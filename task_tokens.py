@@ -5,6 +5,14 @@ Claude Code writes every API call's usage into JSONL transcripts under
 ~/.claude/projects/. This script reads them, assigns each API call to a task
 by its [spec/task/phase] tag, and prints totals per task.
 
+Time per tag (from the timestamp on every transcript line):
+  active  time Claude was working on the tag. Gaps that end at a human prompt
+          (the person reading/typing), gaps spent waiting for a sub-agent
+          (that time belongs to the sub-agent), and gaps longer than --idle
+          are not counted. Overlapping work (parallel agents) counts once.
+  span    first to last event of the tag, minus gaps longer than --idle.
+  gap     span - active: time between phases (orchestration, waiting).
+
 Tag rule (first match wins):
   1. sub-agent: its description (from agent-*.meta.json), then its first prompt
   2. sub-agent without a tag: the tag of the transcript that spawned it
@@ -25,6 +33,7 @@ import re
 import sys
 import unicodedata
 from collections import defaultdict
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -177,6 +186,41 @@ class Transcript:
     first_ts: str = ""
     tool_use_ids: Set[str] = field(default_factory=set)
     requests: Dict[str, Request] = field(default_factory=dict)
+    events: List["Event"] = field(default_factory=list)
+
+
+@dataclass
+class Event:
+    ts: str
+    uuid: Optional[str]
+    human: bool                 # a prompt the person typed
+    result_ids: Tuple[str, ...]  # tool_use ids this line returns results for
+
+
+def parse_ts(ts: str) -> Optional[float]:
+    """ISO-8601 timestamp -> epoch seconds."""
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return None
+
+
+def _event(d: dict) -> Optional[Event]:
+    typ = d.get("type")
+    ts = d.get("timestamp")
+    if typ not in ("user", "assistant", "system") or not isinstance(ts, str):
+        return None
+    human, result_ids = False, ()
+    if typ == "user":
+        content = (d.get("message") or {}).get("content")
+        if isinstance(content, list):
+            result_ids = tuple(
+                b.get("tool_use_id") for b in content
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id")
+            )
+        human = (not d.get("isMeta") and not d.get("isCompactSummary")
+                 and bool(clean_prompt(content)))
+    return Event(ts, d.get("uuid"), human, result_ids)
 
 
 def _iter_jsonl(path: str) -> Iterable[dict]:
@@ -227,6 +271,9 @@ def _usage_request(d: dict) -> Optional[Request]:
 def read_transcript(t: Transcript) -> Transcript:
     for d in _iter_jsonl(t.path):
         typ = d.get("type")
+        ev = _event(d)
+        if ev is not None:
+            t.events.append(ev)
         if not t.first_ts and d.get("timestamp"):
             t.first_ts = d["timestamp"]
         if t.cwd is None and d.get("cwd"):
@@ -298,6 +345,7 @@ def discover(projects_dir: str, project_filter: Optional[str] = None) -> List[Li
 
 UNTAGGED = "(untagged)"
 OVERHEAD = "(overhead)"
+DEFAULT_IDLE = 30 * 60  # seconds
 
 
 def _session_key(main: Transcript) -> Tag:
@@ -351,10 +399,44 @@ class Row:
     sessions: Set[str] = field(default_factory=set)
     agents: Set[str] = field(default_factory=set)
     models: Set[str] = field(default_factory=set)
+    points: List[float] = field(default_factory=list)              # event times
+    work: List[Tuple[float, float]] = field(default_factory=list)  # working intervals
+    extra_active: float = 0.0  # overhead time spread in by --allocate-overhead
 
     @property
     def total(self) -> int:
         return self.input + self.cache_write + self.cache_read + self.output
+
+    def add_events(self, pts: List[Tuple[float, bool]], idle: float) -> None:
+        """pts: (time, ends_work) for one transcript. A gap counts as work
+        unless the event that ends it is a human prompt or a sub-agent's
+        result (ends_work), or it is longer than idle."""
+        pts = sorted(pts, key=lambda p: p[0])
+        self.points.extend(p[0] for p in pts)
+        for (a, _), (b, not_work) in zip(pts, pts[1:]):
+            if not not_work and 0 < b - a <= idle:
+                self.work.append((a, b))
+
+    @property
+    def active(self) -> float:
+        total, end = 0.0, None
+        for a, b in sorted(self.work):
+            if end is None or a > end:
+                total += b - a
+                end = b
+            elif b > end:
+                total += b - end
+                end = b
+        return total + self.extra_active
+
+    def span(self, idle: float) -> float:
+        pts = sorted(self.points)
+        return sum(d for d in (b - a for a, b in zip(pts, pts[1:])) if d <= idle)
+
+    def timing(self, idle: float) -> Tuple[float, float, float]:
+        """(active, span, gap) in seconds."""
+        active, span = self.active, self.span(idle)
+        return active, span, max(0.0, span - active)
 
     def add(self, r: Request, session_id: str, agent_id: Optional[str]) -> None:
         self.requests += 1
@@ -384,6 +466,9 @@ class Row:
         self.sessions |= o.sessions
         self.agents |= o.agents
         self.models |= o.models
+        self.points.extend(o.points)
+        self.work.extend(o.work)
+        self.extra_active += o.extra_active
 
 
 def collect(
@@ -391,13 +476,40 @@ def collect(
     project_filter: Optional[str] = None,
     since: Optional[str] = None,
     until: Optional[str] = None,
+    idle: float = DEFAULT_IDLE,
 ) -> Dict[Tag, Row]:
     rows: Dict[Tag, Row] = {}
     seen: Set[str] = set()
+    seen_events: Set[str] = set()
+
+    def row_for(key: Tag) -> Row:
+        row = rows.get(key)
+        if row is None:
+            row = rows[key] = Row(*key)
+        return row
+
     for group in discover(projects_dir, project_filter):
         keys = resolve_keys(group)
+        spawn_ids = {t.spawn_tool_use_id for t in group[1:] if t.spawn_tool_use_id}
         for t in group:
             key = keys[t.path]
+            pts: List[Tuple[float, bool]] = []
+            for ev in t.events:
+                # A resumed or forked session copies earlier lines: count once.
+                if ev.uuid:
+                    if ev.uuid in seen_events:
+                        continue
+                    seen_events.add(ev.uuid)
+                if since and ev.ts < since:
+                    continue
+                if until and ev.ts >= until:
+                    continue
+                sec = parse_ts(ev.ts)
+                if sec is None:
+                    continue
+                pts.append((sec, ev.human or bool(spawn_ids.intersection(ev.result_ids))))
+            if pts:
+                row_for(key).add_events(pts, idle)
             for r in sorted(t.requests.values(), key=lambda x: x.ts):
                 # A resumed or forked session repeats earlier requests:
                 # count each request id once, in the session seen first.
@@ -408,10 +520,7 @@ def collect(
                     continue
                 if until and r.ts and r.ts >= until:
                     continue
-                row = rows.get(key)
-                if row is None:
-                    row = rows[key] = Row(*key)
-                row.add(r, t.session_id, t.agent_id)
+                row_for(key).add(r, t.session_id, t.agent_id)
     return rows
 
 
@@ -445,6 +554,7 @@ def allocate_overhead(rows: List[Row]) -> List[Row]:
             result.extend(items)
             continue
         oh = overhead[0]
+        oh_active = oh.active
         weights = [t.cost if t.cost > 0 else t.total for t in tasks]
         wsum = sum(weights) or len(tasks)
         weights = weights if sum(weights) else [1] * len(tasks)
@@ -455,6 +565,7 @@ def allocate_overhead(rows: List[Row]) -> List[Row]:
             t.cache_read += round(oh.cache_read * share)
             t.output += round(oh.output * share)
             t.cost += oh.cost * share
+            t.extra_active += oh_active * share
             t.sessions |= oh.sessions
         result.extend(tasks)
     return result
@@ -490,19 +601,40 @@ def _pad(s: str, w: int, right: bool = False) -> str:
     return gap + s if right else s + gap
 
 
+def fmt_duration(sec: float) -> str:
+    s = int(round(sec))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def parse_duration(text: str) -> float:
+    """'30m', '1h', '90s' or a bare number of minutes -> seconds."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*", text or "")
+    if not m:
+        raise ValueError(text)
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "": 60}[m.group(2)]
+
+
 def _fmt_cost(r: Row) -> str:
     s = f"{r.cost:,.2f}"
     return s + ("*" if r.unpriced else "")
 
 
-def print_table(rows: List[Row], by_phase: bool, out=sys.stdout) -> None:
+def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
+                out=sys.stdout) -> None:
     cols = [("spec", 14, False), ("task", 34, False)]
     if by_phase:
         cols.append(("phase", 8, False))
     cols += [
         ("reqs", 6, True), ("input", 11, True), ("cache_w", 11, True),
         ("cache_r", 13, True), ("output", 11, True), ("total", 13, True),
-        ("cost_usd", 10, True),
+        ("cost_usd", 10, True), ("active", 8, True), ("span", 8, True),
+        ("gap", 8, True),
     ]
 
     def line(values: List[str]) -> str:
@@ -514,6 +646,7 @@ def print_table(rows: List[Row], by_phase: bool, out=sys.stdout) -> None:
             v.append(r.phase or "")
         v += [f"{r.requests:,}", f"{r.input:,}", f"{r.cache_write:,}",
               f"{r.cache_read:,}", f"{r.output:,}", f"{r.total:,}", _fmt_cost(r)]
+        v += [fmt_duration(x) for x in r.timing(idle)]
         return v
 
     print(line([c[0] for c in cols]), file=out)
@@ -540,9 +673,12 @@ def print_table(rows: List[Row], by_phase: bool, out=sys.stdout) -> None:
               "their tokens are counted but their cost is not.", file=out)
     print(f"Prices as of {PRICES_AS_OF} (API list price; a Pro/Max plan does not "
           "bill per token, so read cost as the API-equivalent).", file=out)
+    print(f"Time: active = Claude working, span = first to last event, gap = span - active. "
+          f"Breaks over {fmt_duration(idle)} are left out (--idle).", file=out)
 
 
-def row_dict(r: Row) -> dict:
+def row_dict(r: Row, idle: float = DEFAULT_IDLE) -> dict:
+    active, span, gap = r.timing(idle)
     return {
         "spec": r.spec,
         "task": r.task if r.task is not None else OVERHEAD,
@@ -555,6 +691,9 @@ def row_dict(r: Row) -> dict:
         "total_tokens": r.total,
         "cost_usd": round(r.cost, 6),
         "unpriced_requests": r.unpriced,
+        "active_seconds": round(active),
+        "span_seconds": round(span),
+        "gap_seconds": round(gap),
         "sessions": sorted(r.sessions),
         "agents": len(r.agents),
         "models": sorted(r.models),
@@ -579,8 +718,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="spread each spec's overhead over its tasks, by cost")
     ap.add_argument("--since", help="UTC start, inclusive (e.g. 2026-11-01)")
     ap.add_argument("--until", help="UTC end, exclusive (e.g. 2026-12-01)")
+    ap.add_argument("--idle", default="30m",
+                    help="gaps longer than this are breaks, not task time "
+                         "(e.g. 30m, 1h, 90s; default 30m)")
     ap.add_argument("--format", choices=["table", "csv", "json"], default="table")
     args = ap.parse_args(argv)
+    try:
+        idle = parse_duration(args.idle)
+    except ValueError:
+        ap.error(f"--idle {args.idle!r} is not a duration (e.g. 30m, 1h, 90s)")
 
     if args.by_phase and args.allocate_overhead:
         ap.error("--by-phase and --allocate-overhead cannot be used together")
@@ -588,7 +734,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"No transcript folder at {args.projects_dir}", file=sys.stderr)
         return 1
 
-    raw = collect(args.projects_dir, args.project, args.since, args.until)
+    raw = collect(args.projects_dir, args.project, args.since, args.until, idle)
     rows = roll_up(raw, args.by_phase)
     if args.tagged_only:
         rows = [r for r in rows if r.spec != UNTAGGED]
@@ -605,7 +751,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     rows.sort(key=_sort_key)
 
     if args.format == "json":
-        json.dump({"prices_as_of": PRICES_AS_OF, "rows": [row_dict(r) for r in rows]},
+        json.dump({"prices_as_of": PRICES_AS_OF, "idle_seconds": idle,
+                   "rows": [row_dict(r, idle) for r in rows]},
                   sys.stdout, ensure_ascii=False, indent=2)
         print()
     elif args.format == "csv":
@@ -613,7 +760,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         keys = list(row_dict(Row("", None, None)).keys())
         w.writerow(keys)
         for r in rows:
-            d = row_dict(r)
+            d = row_dict(r, idle)
             d["sessions"] = " ".join(d["sessions"])
             d["models"] = " ".join(d["models"])
             w.writerow([d[k] for k in keys])
@@ -621,7 +768,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not rows:
             print("No matching usage found.")
         else:
-            print_table(rows, args.by_phase)
+            print_table(rows, args.by_phase, idle)
     return 0
 
 

@@ -160,5 +160,92 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(sum(r.input for r in checkout), 150 + 1300 + 400 + 200 + 700)
 
 
+def tool_result(tool_use_id, ts):
+    return {"type": "user", "timestamp": ts, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_use_id, "content": "done"}]}}
+
+
+def ts(hhmm, day=1):
+    return f"2026-11-{day:02d}T{hhmm}:00Z"
+
+
+class TimingTest(unittest.TestCase):
+    """impl 10:10-10:12, review 10:13-10:15, fix 10:18-10:20, orchestrated."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        proj = os.path.join(self.root, "-proj-shop")
+        sid = "55555555-eeee"
+        write_jsonl(os.path.join(proj, sid + ".jsonl"), [
+            user("[checkout] 派工", ts=ts("10:09")),
+            assistant("o1", ts("10:10"), inp=10, out=1, tool_use="tu_impl"),
+            tool_result("tu_impl", ts("10:12")),       # waiting for impl agent
+            assistant("o2", ts("10:13"), inp=10, out=1, tool_use="tu_review"),
+            tool_result("tu_review", ts("10:15")),
+            assistant("o3", ts("10:16"), inp=10, out=1),   # orchestrator thinks
+            user("ok, fix it", ts=ts("10:17")),            # human typed
+            assistant("o4", ts("10:18"), inp=10, out=1, tool_use="tu_fix"),
+            tool_result("tu_fix", ts("10:20")),
+        ])
+        sdir = os.path.join(proj, sid)
+        write_agent(sdir, "impl", "[checkout/T3/impl] x", "tu_impl", [
+            user("go", ts=ts("10:10")), assistant("a1", ts("10:12"), inp=5, out=1)])
+        write_agent(sdir, "review", "[checkout/T3/review] x", "tu_review", [
+            user("go", ts=ts("10:13")), assistant("a2", ts("10:15"), inp=5, out=1)])
+        write_agent(sdir, "fix", "[checkout/T3/fix] x", "tu_fix", [
+            user("go", ts=ts("10:18")), assistant("a3", ts("10:20"), inp=5, out=1)])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def rows(self, by_phase=False, idle=tt.DEFAULT_IDLE):
+        raw = tt.collect(self.root, idle=idle)
+        return {(r.spec, r.task, r.phase): r for r in tt.roll_up(raw, by_phase)}
+
+    def test_task_active_span_gap(self):
+        t3 = self.rows()[("checkout", "t3", None)]
+        self.assertEqual(t3.timing(tt.DEFAULT_IDLE), (6 * 60, 10 * 60, 4 * 60))
+
+    def test_by_phase(self):
+        rows = self.rows(by_phase=True)
+        for phase in ("impl", "review", "fix"):
+            self.assertEqual(rows[("checkout", "t3", phase)].active, 120)
+
+    def test_overhead_excludes_waiting_for_agents_and_human(self):
+        oh = self.rows()[("checkout", None, None)]
+        # 10:09-10:10 (start), 10:12-10:13, 10:15-10:16 (o3) and 10:17-10:18.
+        # 10:16-10:17 ends at a human prompt; agent runs are the agents' time.
+        self.assertEqual(oh.active, 4 * 60)
+        self.assertEqual(oh.span(tt.DEFAULT_IDLE), 11 * 60)
+
+    def test_idle_cutoff(self):
+        t3 = self.rows(idle=120)[("checkout", "t3", None)]
+        # 10:15-10:18 is longer than 2m: a break, not part of the span.
+        self.assertEqual(t3.timing(120), (6 * 60, 7 * 60, 1 * 60))
+
+    def test_parallel_work_counts_once(self):
+        r = tt.Row("s", "t", None)
+        r.add_events([(0, False), (100, False)], idle=1000)
+        r.add_events([(50, False), (150, False)], idle=1000)
+        self.assertEqual(r.active, 150)
+        self.assertEqual(r.span(1000), 150)
+
+    def test_allocate_overhead_time(self):
+        raw = tt.collect(self.root)
+        rows = tt.allocate_overhead(tt.roll_up(raw, by_phase=False))
+        (t3,) = [r for r in rows if r.spec == "checkout"]
+        self.assertEqual(t3.active, 10 * 60)
+
+    def test_helpers(self):
+        self.assertEqual(tt.parse_duration("30m"), 1800)
+        self.assertEqual(tt.parse_duration("1h"), 3600)
+        self.assertEqual(tt.parse_duration("90s"), 90)
+        self.assertEqual(tt.parse_duration("15"), 900)
+        self.assertEqual(tt.fmt_duration(45), "45s")
+        self.assertEqual(tt.fmt_duration(366), "6m06s")
+        self.assertEqual(tt.fmt_duration(3900), "1h05m")
+
+
 if __name__ == "__main__":
     unittest.main()
