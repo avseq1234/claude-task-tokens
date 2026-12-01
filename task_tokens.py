@@ -631,6 +631,7 @@ def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
     if by_phase:
         cols.append(("phase", 8, False))
     cols += [
+        ("model", 34, False),
         ("reqs", 6, True), ("input", 11, True), ("cache_w", 11, True),
         ("cache_r", 13, True), ("output", 11, True), ("total", 13, True),
         ("cost_usd", 10, True), ("active", 8, True), ("span", 8, True),
@@ -644,6 +645,7 @@ def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
         v = [spec, task]
         if by_phase:
             v.append(r.phase or "")
+        v.append(", ".join(sorted(r.models)))
         v += [f"{r.requests:,}", f"{r.input:,}", f"{r.cache_write:,}",
               f"{r.cache_read:,}", f"{r.output:,}", f"{r.total:,}", _fmt_cost(r)]
         v += [fmt_duration(x) for x in r.timing(idle)]
