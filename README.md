@@ -165,6 +165,17 @@ checkout        t4                       1     700        0        0      70    
 - **時間的限制**：只算得到 Claude 這邊的時間。你在兩句 prompt 之間讀結果、思考的時間會算進 `span`（不超過 `--idle` 的話），但不算 `active`。等你按 permission 允許的時間目前算在 `active` 裡。
 - tag 只對加上 tag 之後的工作有效；舊紀錄會以 session 為單位列在 `(untagged)`。
 
+## 網頁介面
+
+`web_ui.py` 是 `task_tokens.py` 的網頁版：在表單填條件、按 Run，就會執行腳本並顯示同樣的結果（`task_tokens.py` 不會被修改）。
+
+```bash
+python3 web_ui.py              # 開啟 http://127.0.0.1:8765
+python3 web_ui.py --port 9000  # 換埠號
+```
+
+預設只接受本機連線。`--host 0.0.0.0` 會讓同一個網路的其他電腦也能看到，而且沒有登入機制，請自行留意。
+
 ## 測試
 
 ```bash
