@@ -124,6 +124,7 @@ python3 task_tokens.py --tag checkout           # 只看一份 spec
 python3 task_tokens.py --tag checkout/T3 --by-phase   # 一個 task，拆成各階段
 python3 task_tokens.py --tagged-only --allocate-overhead
 python3 task_tokens.py --project my-site --since 2026-11-01
+python3 task_tokens.py --model opus-5-6          # 只看某個 model 的費用
 python3 task_tokens.py --tag checkout --by-phase --idle 1h  # 超過 1 小時的空檔才算休息
 python3 task_tokens.py --format csv > usage.csv # 或 --format json
 ```
@@ -135,6 +136,7 @@ python3 task_tokens.py --format csv > usage.csv # 或 --format json
 | `--allocate-overhead` | 把 spec 的協調成本依各 task 的花費比例分攤 |
 | `--tagged-only` | 隱藏沒有 tag 的 session |
 | `--project` | 只看專案資料夾名稱或 cwd 含有這段文字的 session |
+| `--model` | 只算某個 model 的 token 和費用，例如 `opus-5-6`；寫 `opus` 代表所有 opus 版本。時間欄位仍是整列的時間 |
 | `--since` / `--until` | UTC 時間範圍（含 since，不含 until） |
 | `--idle` | 空檔超過這個長度就當作休息，不算時間。例如 `30m`（預設）、`1h`、`90s`；只寫數字代表分鐘 |
 | `--format` | `table`（預設）、`csv`、`json` |
@@ -161,7 +163,7 @@ checkout        t4                    shop        1     700        0        0   
 
 - **去重**：同一次 API 呼叫在紀錄裡會被拆成好幾行，每行都帶同一份 usage。腳本依 `requestId` 只算一次；resume 或 fork 出來的 session 重複出現的請求也只算一次。
 - **四種 token 要分開看**：cache read 的單價大約只有一般 input 的 1/10 到 1/40，比較 task 時看 `cost_usd` 比看 `total` 準。
-- **價格**：內建 2026-11-03 的 API 定價（`PRICES` 表，cache 寫入 5 分鐘為 input 的 1.25 倍、1 小時為 2 倍；fast mode 為 2 倍）。表裡沒有的模型只算 token，不算金額，會在報表標 `*`。Pro / Max 方案不按 token 計費，`cost_usd` 請當作「換算成 API 的等值金額」。
+- **價格**：內建 2026-12-24 的 API 定價（`PRICES` 表，cache 寫入 5 分鐘為 input 的 1.25 倍、1 小時為 2 倍；fast mode 為 2 倍）。表裡沒有的模型只算 token，不算金額，會在報表標 `*`。Pro / Max 方案不按 token 計費，`cost_usd` 請當作「換算成 API 的等值金額」。
 - **紀錄保留期限**：Claude Code 預設只保留約 30 天的紀錄。想長期追蹤，請在 `~/.claude/settings.json` 調大 `cleanupPeriodDays`，或定期把 `--format csv` 的結果另存。
 - **範圍**：只涵蓋這台電腦上的 Claude Code，不包含 claude.ai 網頁版或其他電腦上的對話。
 - **時間的限制**：只算得到 Claude 這邊的時間。你在兩句 prompt 之間讀結果、思考的時間會算進 `span`（不超過 `--idle` 的話），但不算 `active`。等你按 permission 允許的時間目前算在 `active` 裡。

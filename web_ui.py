@@ -29,12 +29,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from task_tokens import PRICES
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "task_tokens.py")
 TIMEOUT_SECONDS = 600
 
 UNTAGGED = "(untagged)"  # same labels as task_tokens.py
-TEXT_FIELDS = (("--tag", "tag"), ("--project", "project"), ("--since", "since"),
+TEXT_FIELDS = (("--tag", "tag"), ("--project", "project"), ("--model", "model"),
+               ("--since", "since"),
                ("--until", "until"), ("--idle", "idle"))
 FLAG_FIELDS = (("--by-phase", "by_phase"), ("--allocate-overhead", "allocate_overhead"),
                ("--tagged-only", "tagged_only"))
@@ -252,6 +255,10 @@ def _sum_row(spec: str, task: str, d: dict, times: Optional[Times], by_phase: bo
     return f'<tr class="{cls}" data-i="{i}">{"".join(cells)}</tr>'
 
 
+def model_names() -> List[str]:
+    return sorted(m.replace("claude-", "") for m in PRICES)
+
+
 def render_table(rows: List[dict], by_phase: bool, total_times: Optional[Times],
                  sub_times: Dict[str, Times]) -> str:
     if not rows:
@@ -323,8 +330,11 @@ def render_result(q: dict, extra: List[str]) -> Tuple[str, List[dict]]:
     by_phase = field(q, "by_phase") == "on"
     unpriced = add_up(rows)["unpriced_requests"] if rows else 0
     note = ""
+    if field(q, "model"):
+        note = ('<p class="note">Model filter: tokens and cost count only that model; '
+                "time still covers all models in each row.</p>")
     if unpriced:
-        note = (f'<p class="note">* {unpriced} request(s) use a model with no price; '
+        note += (f'<p class="note">* {unpriced} request(s) use a model with no price; '
                 "their tokens are counted but their cost is not.</p>")
     elapsed = time.monotonic() - started
     meta = (
@@ -420,6 +430,9 @@ PAGE = """<!doctype html>
     <label>Project
       <input type="text" name="project" value="%%project%%" placeholder="my-site" list="projects">
       <span class="hint">part of the project folder or cwd</span></label>
+    <label>Model
+      <input type="text" name="model" value="%%model%%" placeholder="opus-5-6 or opus" list="models">
+      <span class="hint">tokens and cost of this model only</span></label>
     <label>Since
       <input type="date" name="since" value="%%since%%">
       <span class="hint">UTC, inclusive</span></label>
@@ -447,6 +460,7 @@ PAGE = """<!doctype html>
   </div>
   <datalist id="projects">%%project_options%%</datalist>
   <datalist id="tags">%%tag_options%%</datalist>
+  <datalist id="models">%%model_options%%</datalist>
 </form>
 <div id="result">%%result%%</div>
 <footer>Same as: <code id="cmd">%%cmd%%</code><button type="button" class="copy" data-copy="cmd">Copy</button></footer>
@@ -571,6 +585,7 @@ def render_page(q: dict) -> str:
         values[name] = "checked" if field(q, name) == "on" else ""
     values["project_options"] = "".join(f'<option value="{esc(p)}">' for p in project_names())
     values["tag_options"] = "".join(f'<option value="{esc(t)}">' for t in tag_names(rows))
+    values["model_options"] = "".join(f'<option value="{esc(m)}">' for m in model_names())
     values["cmd"] = esc(shlex.join(["python3", "task_tokens.py", *extra]))
     values["result"] = result
     return fill(PAGE, values)

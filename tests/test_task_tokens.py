@@ -125,6 +125,25 @@ class CollectTest(unittest.TestCase):
         main = tt.Transcript("x", "s", "-Users-a-web", is_agent=False, cwd="/Users/a/my-site/")
         self.assertEqual(tt.project_name(main), "my-site")
 
+    def test_model_matching_is_exact_or_family(self):
+        self.assertTrue(tt.model_matches("claude-opus-5-6", "opus-5-6"))
+        self.assertTrue(tt.model_matches("claude-opus-5-6[1m]", "claude-opus-5-6"))
+        self.assertTrue(tt.model_matches("claude-opus-5-6", "opus"))
+        self.assertFalse(tt.model_matches("claude-opus-5-6", "opus-5"))
+        self.assertFalse(tt.model_matches("claude-sonnet-5-6", "opus"))
+
+    def test_model_filter_counts_only_that_model(self):
+        root = os.path.join(self.tmp.name, "mix")
+        other = assistant("m2", "2026-11-01T00:00:02Z", inp=7, out=3)
+        other["message"]["model"] = "claude-sonnet-5-6"
+        first = assistant("m1", "2026-11-01T00:00:01Z", inp=100, out=10)
+        first["message"]["model"] = "claude-opus-5-6"
+        write_jsonl(os.path.join(root, "p", "s.jsonl"), [user("[mix] go"), first, other])
+        (row,) = tt.collect(root, model="sonnet-5-6").values()
+        self.assertEqual((row.requests, row.input, row.output), (1, 7, 3))
+        self.assertAlmostEqual(row.cost, (7 * 2 + 3 * 10) / 1e6)
+        self.assertEqual(tt.collect(root, model="haiku"), {})
+
     def test_overhead_is_deduplicated(self):
         oh = self.get("checkout", None)
         self.assertEqual(oh.requests, 2)

@@ -41,7 +41,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 # Pricing
 # ---------------------------------------------------------------------------
 
-PRICES_AS_OF = "2026-11-03"
+PRICES_AS_OF = "2026-12-24"
 
 # USD per 1M tokens: (input, output, cache_read).
 # Cache writes: 5-minute TTL = 1.25x input, 1-hour TTL = 2x input.
@@ -52,11 +52,13 @@ PRICES: Dict[str, Tuple[float, float, float]] = {
     "claude-mythos-5-1": (10.00, 50.00, 0.25),
     "claude-fable-5": (10.00, 50.00, 1.00),
     "claude-mythos-5": (10.00, 50.00, 1.00),
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
     "claude-opus-5": (5.00, 25.00, 0.50),
     "claude-opus-4-8": (5.00, 25.00, 0.50),
     "claude-opus-4-7": (5.00, 25.00, 0.50),
     "claude-opus-4-6": (5.00, 25.00, 0.50),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-sonnet-5": (2.00, 10.00, 0.20),
     "claude-sonnet-4-6": (3.00, 15.00, 0.30),
@@ -75,6 +77,15 @@ def normalize_model(model: str) -> str:
     m = re.sub(r"[-@]\d{8}$", "", m)       # dated snapshots
     m = re.sub(r"-v\d+(:\d+)?$", "", m)    # bedrock -v1:0
     return m
+
+
+def model_matches(model: str, wanted: str) -> bool:
+    """wanted is one exact model ("opus-5-6", "claude-opus-5-6") or a family
+    name ("opus") for all its versions. "opus-5" does not include opus-5-6."""
+    name, want = normalize_model(model), normalize_model(wanted)
+    if want.isalpha() and want != "claude":
+        return name.startswith(f"claude-{want}-")
+    return name in (want, f"claude-{want}")
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +496,7 @@ def collect(
     since: Optional[str] = None,
     until: Optional[str] = None,
     idle: float = DEFAULT_IDLE,
+    model: Optional[str] = None,
 ) -> Dict[Tag, Row]:
     rows: Dict[Tag, Row] = {}
     seen: Set[str] = set()
@@ -530,8 +542,12 @@ def collect(
                     continue
                 if until and r.ts and r.ts >= until:
                     continue
+                if model and not model_matches(r.model, model):
+                    continue
                 row_for(key).add(r, t.session_id, t.agent_id)
                 row_for(key).projects.add(project)
+    if model:  # rows with time only, or only other models, are not wanted
+        rows = {k: r for k, r in rows.items() if r.requests}
     return rows
 
 
@@ -727,6 +743,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="transcript folder (default: ~/.claude/projects)")
     ap.add_argument("--project", help="only sessions whose project folder or cwd contains this text")
     ap.add_argument("--tag", help="only this spec or task, e.g. checkout or checkout/T3")
+    ap.add_argument("--model", help="count only this model's requests, e.g. opus-5-6, or a family: opus")
     ap.add_argument("--tagged-only", action="store_true", help="hide untagged sessions")
     ap.add_argument("--by-phase", action="store_true", help="split each task by phase")
     ap.add_argument("--allocate-overhead", action="store_true",
@@ -749,7 +766,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"No transcript folder at {args.projects_dir}", file=sys.stderr)
         return 1
 
-    raw = collect(args.projects_dir, args.project, args.since, args.until, idle)
+    raw = collect(args.projects_dir, args.project, args.since, args.until, idle, args.model)
     rows = roll_up(raw, args.by_phase)
     if args.tagged_only:
         rows = [r for r in rows if r.spec != UNTAGGED]
@@ -784,6 +801,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("No matching usage found.")
         else:
             print_table(rows, args.by_phase, idle)
+            if args.model:
+                print(f"Model filter {args.model!r}: tokens and cost count only that model; "
+                      "time still covers all models in each row.")
     return 0
 
 
