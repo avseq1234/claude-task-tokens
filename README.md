@@ -143,13 +143,15 @@ python3 task_tokens.py --format csv > usage.csv # 或 --format json
 輸出範例：
 
 ```
-spec            task                  reqs   input  cache_w  cache_r  output   total  cost_usd  active    span     gap
-checkout        (overhead)               2     150        0        0      15     165      0.00   1m10s  11m00s   9m50s
-checkout        t3                       4   1,900      500    2,000     290   4,690      0.02   6m00s  10m00s   4m00s
-checkout        t4                       1     700        0        0      70     770      0.00   3m20s   3m20s      0s
-                = checkout subtotal      7   2,750      500    2,000     375   5,625      0.02  10m30s  14m00s   3m30s
-(untagged)      33333333 Change homepage title  1  80     0        0       8      88      0.00     12s     12s      0s
+spec            task                  project  reqs   input  cache_w  cache_r  output   total  cost_usd  active    span     gap
+checkout        (overhead)            shop        2     150        0        0      15     165      0.00   1m10s  11m00s   9m50s
+checkout        t3                    shop        4   1,900      500    2,000     290   4,690      0.02   6m00s  10m00s   4m00s
+checkout        t4                    shop        1     700        0        0      70     770      0.00   3m20s   3m20s      0s
+                = checkout subtotal               7   2,750      500    2,000     375   5,625      0.02  10m30s  14m00s   3m30s
+(untagged)      33333333 Change homepage title  shop  1  80     0        0       8      88      0.00     12s     12s      0s
 ```
+
+`project` 是開這個 session 時所在的資料夾名稱；同一列橫跨多個資料夾時會全部列出。
 
 ## 讓 Claude 自動帶 tag
 

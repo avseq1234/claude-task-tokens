@@ -10,7 +10,7 @@ import web_ui  # noqa: E402
 
 def row(spec, task, cost=1.0, total=100, **kw):
     r = {
-        "spec": spec, "task": task, "phase": None, "requests": 1,
+        "spec": spec, "task": task, "phase": None, "project": "shop", "requests": 1,
         "input_tokens": 10, "cache_write_tokens": 20, "cache_read_tokens": 30,
         "output_tokens": 40, "total_tokens": total, "cost_usd": cost,
         "unpriced_requests": 0, "active_seconds": 60, "span_seconds": 120,

@@ -399,6 +399,7 @@ class Row:
     sessions: Set[str] = field(default_factory=set)
     agents: Set[str] = field(default_factory=set)
     models: Set[str] = field(default_factory=set)
+    projects: Set[str] = field(default_factory=set)         # session folder names
     points: List[float] = field(default_factory=list)              # event times
     work: List[Tuple[float, float]] = field(default_factory=list)  # working intervals
     extra_active: float = 0.0  # overhead time spread in by --allocate-overhead
@@ -466,9 +467,16 @@ class Row:
         self.sessions |= o.sessions
         self.agents |= o.agents
         self.models |= o.models
+        self.projects |= o.projects
         self.points.extend(o.points)
         self.work.extend(o.work)
         self.extra_active += o.extra_active
+
+
+def project_name(main: Transcript) -> str:
+    """Name of the folder the session was started in."""
+    cwd = (main.cwd or "").rstrip("/\\")
+    return re.split(r"[/\\]", cwd)[-1] if cwd else main.project
 
 
 def collect(
@@ -491,6 +499,7 @@ def collect(
     for group in discover(projects_dir, project_filter):
         keys = resolve_keys(group)
         spawn_ids = {t.spawn_tool_use_id for t in group[1:] if t.spawn_tool_use_id}
+        project = project_name(group[0])
         for t in group:
             key = keys[t.path]
             pts: List[Tuple[float, bool]] = []
@@ -510,6 +519,7 @@ def collect(
                 pts.append((sec, ev.human or bool(spawn_ids.intersection(ev.result_ids))))
             if pts:
                 row_for(key).add_events(pts, idle)
+                row_for(key).projects.add(project)
             for r in sorted(t.requests.values(), key=lambda x: x.ts):
                 # A resumed or forked session repeats earlier requests:
                 # count each request id once, in the session seen first.
@@ -521,6 +531,7 @@ def collect(
                 if until and r.ts and r.ts >= until:
                     continue
                 row_for(key).add(r, t.session_id, t.agent_id)
+                row_for(key).projects.add(project)
     return rows
 
 
@@ -567,6 +578,7 @@ def allocate_overhead(rows: List[Row]) -> List[Row]:
             t.cost += oh.cost * share
             t.extra_active += oh_active * share
             t.sessions |= oh.sessions
+            t.projects |= oh.projects
         result.extend(tasks)
     return result
 
@@ -627,7 +639,7 @@ def _fmt_cost(r: Row) -> str:
 
 def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
                 out=sys.stdout) -> None:
-    cols = [("spec", 14, False), ("task", 34, False)]
+    cols = [("spec", 14, False), ("task", 34, False), ("project", 22, False)]
     if by_phase:
         cols.append(("phase", 8, False))
     cols += [
@@ -641,8 +653,8 @@ def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
     def line(values: List[str]) -> str:
         return "  ".join(_pad(v, w, right) for v, (_, w, right) in zip(values, cols))
 
-    def values(r: Row, spec: str, task: str) -> List[str]:
-        v = [spec, task]
+    def values(r: Row, spec: str, task: str, project: str = "") -> List[str]:
+        v = [spec, task, project]
         if by_phase:
             v.append(r.phase or "")
         v.append(", ".join(sorted(r.models)))
@@ -665,7 +677,7 @@ def print_table(rows: List[Row], by_phase: bool, idle: float = DEFAULT_IDLE,
         subtotal.merge(r)
         grand.merge(r)
         task = r.task if r.task is not None else OVERHEAD
-        print(line(values(r, r.spec, task)), file=out)
+        print(line(values(r, r.spec, task, ", ".join(sorted(r.projects)))), file=out)
     if subtotal is not None and current != UNTAGGED:
         print(line(values(subtotal, "", "= " + current + " subtotal")), file=out)
     print("-" * _width(line([c[0] for c in cols])), file=out)
@@ -685,6 +697,7 @@ def row_dict(r: Row, idle: float = DEFAULT_IDLE) -> dict:
         "spec": r.spec,
         "task": r.task if r.task is not None else OVERHEAD,
         "phase": r.phase,
+        "project": ", ".join(sorted(r.projects)),
         "requests": r.requests,
         "input_tokens": r.input,
         "cache_write_tokens": r.cache_write,

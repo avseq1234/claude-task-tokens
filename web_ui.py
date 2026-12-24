@@ -232,7 +232,8 @@ def _data_row(r: dict, by_phase: bool, max_cost: float, i: int) -> str:
     tip = task + "\nsessions: " + ", ".join(s[:8] for s in r["sessions"])
     if r["agents"]:
         tip += f"\nsub-agents: {r['agents']}"
-    cells = [_td(esc(r["spec"]), r["spec"]), _td(esc(task), task, "task", tip)]
+    cells = [_td(esc(r["spec"]), r["spec"]), _td(esc(task), task, "task", tip),
+             _td(esc(r["project"]), r["project"])]
     if by_phase:
         cells.append(_td(esc(r["phase"] or ""), r["phase"] or ""))
     models = ", ".join(m.replace("claude-", "") for m in r["models"])
@@ -243,7 +244,7 @@ def _data_row(r: dict, by_phase: bool, max_cost: float, i: int) -> str:
 
 def _sum_row(spec: str, task: str, d: dict, times: Optional[Times], by_phase: bool,
              cls: str, i: int = 0) -> str:
-    cells = [_td(esc(spec)), _td(esc(task), cls="task")]
+    cells = [_td(esc(spec)), _td(esc(task), cls="task"), _td("")]
     if by_phase:
         cells.append(_td(""))
     cells.append(_td(""))
@@ -255,7 +256,7 @@ def render_table(rows: List[dict], by_phase: bool, total_times: Optional[Times],
                  sub_times: Dict[str, Times]) -> str:
     if not rows:
         return '<p class="empty">No matching usage found.</p>'
-    heads = [("spec", False), ("task", False)]
+    heads = [("spec", False), ("task", False), ("project", False)]
     if by_phase:
         heads.append(("phase", False))
     heads += [("models", False), ("reqs", True), ("input", True), ("cache write", True),

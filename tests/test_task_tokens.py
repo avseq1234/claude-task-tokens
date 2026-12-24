@@ -120,6 +120,11 @@ class CollectTest(unittest.TestCase):
     def get(self, spec, task, phase=None):
         return self.rows[(spec, task, phase)]
 
+    def test_project_is_the_session_folder(self):
+        self.assertEqual(self.get("checkout", "t3").projects, {"-proj-shop"})
+        main = tt.Transcript("x", "s", "-Users-a-web", is_agent=False, cwd="/Users/a/my-site/")
+        self.assertEqual(tt.project_name(main), "my-site")
+
     def test_overhead_is_deduplicated(self):
         oh = self.get("checkout", None)
         self.assertEqual(oh.requests, 2)
