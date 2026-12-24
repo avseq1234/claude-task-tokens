@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -37,7 +38,17 @@ TEXT_FIELDS = (("--tag", "tag"), ("--project", "project"), ("--since", "since"),
                ("--until", "until"), ("--idle", "idle"))
 FLAG_FIELDS = (("--by-phase", "by_phase"), ("--allocate-overhead", "allocate_overhead"),
                ("--tagged-only", "tagged_only"))
-FORM_FIELDS = [name for _, name in TEXT_FIELDS + FLAG_FIELDS]
+FORM_FIELDS = [name for _, name in TEXT_FIELDS + FLAG_FIELDS] + ["range"]
+# Rolling windows that end now: value -> (button label, length).
+RANGES = {
+    "1h": ("Last hour", timedelta(hours=1)),
+    "6h": ("Last 6 hours", timedelta(hours=6)),
+    "12h": ("Last 12 hours", timedelta(hours=12)),
+    "1d": ("Last day", timedelta(days=1)),
+    "1w": ("Last week", timedelta(weeks=1)),
+    "2w": ("Last 2 weeks", timedelta(weeks=2)),
+    "30d": ("Last 30 days", timedelta(days=30)),
+}
 SUM_KEYS = ("requests", "input_tokens", "cache_write_tokens", "cache_read_tokens",
             "output_tokens", "total_tokens", "cost_usd", "unpriced_requests")
 TOKEN_KEYS = ("requests", "input_tokens", "cache_write_tokens", "cache_read_tokens",
@@ -54,15 +65,25 @@ def field(q: dict, name: str) -> str:
     return (q.get(name, [""])[0] or "").strip()
 
 
-def build_args(q: dict) -> List[str]:
+def build_args(q: dict, now: Optional[datetime] = None) -> List[str]:
     """Turn form values into task_tokens.py arguments.
 
     Values are passed as `--flag=value` so that text starting with "-" can not
     be read as another option. No shell is used.
+
+    A known `range` replaces since/until. It is turned into a start time on each
+    run, so reloading the page moves the window forward.
     """
     args = []
+    window = RANGES.get(field(q, "range"))
     for flag, name in TEXT_FIELDS:
         value = field(q, name)
+        if window and name in ("since", "until"):
+            value = ""
+            if name == "since":
+                # No "Z": task_tokens.py compares timestamps as text.
+                start = (now or datetime.now(timezone.utc)) - window[1]
+                value = start.strftime("%Y-%m-%dT%H:%M:%S")
         if value:
             args.append(f"{flag}={value}")
     for flag, name in FLAG_FIELDS:
@@ -349,6 +370,7 @@ PAGE = """<!doctype html>
   .ranges button, #reset-sort, .copy { font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 999px;
          border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
   .ranges button:hover, #reset-sort:hover, .copy:hover { border-color: var(--accent); }
+  .ranges button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #fff; }
   .actions { margin-left: auto; display: flex; gap: 10px; align-items: center; }
   .run { padding: 7px 18px; font: inherit; font-weight: 600; border-radius: 6px; border: 0;
          background: var(--accent); color: #fff; cursor: pointer; }
@@ -414,9 +436,9 @@ PAGE = """<!doctype html>
       <label title="Hide sessions without a tag"><input type="checkbox" name="tagged_only" %%tagged_only%%> Tagged only</label>
     </div>
     <div class="ranges">Range:
+      <input type="hidden" name="range" value="%%range%%">
+      %%range_buttons%%
       <button type="button" data-range="today">Today</button>
-      <button type="button" data-range="7">7 days</button>
-      <button type="button" data-range="30">30 days</button>
       <button type="button" data-range="month">This month</button>
       <button type="button" data-range="all">All</button>
     </div>
@@ -458,11 +480,26 @@ PAGE = """<!doctype html>
       var today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
       var r = b.dataset.range, since = '', until = '';
       if (r === 'today') { since = iso(today); until = iso(days(today, 1)); }
-      else if (r === '7' || r === '30') { since = iso(days(today, 1 - Number(r))); until = iso(days(today, 1)); }
       else if (r === 'month') { since = iso(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1))); }
+      form.elements.range.value = '';
       form.elements.since.value = since;
       form.elements.until.value = until;
       form.requestSubmit();
+    });
+  });
+  document.querySelectorAll('[data-window]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      form.elements.range.value = b.dataset.window;
+      form.elements.since.value = '';
+      form.elements.until.value = '';
+      form.requestSubmit();
+    });
+  });
+  // Typing a date replaces the rolling window.
+  [form.elements.since, form.elements.until].forEach(function (el) {
+    el.addEventListener('input', function () {
+      form.elements.range.value = '';
+      document.querySelectorAll('[data-window]').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
     });
   });
 
@@ -522,6 +559,13 @@ def render_page(q: dict) -> str:
     result, rows = render_result(q, extra)
     values = {name: esc(field(q, name)) for _, name in TEXT_FIELDS}
     values["idle"] = esc(field(q, "idle") or "30m")
+    selected = field(q, "range") if field(q, "range") in RANGES else ""
+    values["range"] = selected
+    if selected:  # the window wins, so do not show dates that were not used
+        values["since"] = values["until"] = ""
+    values["range_buttons"] = "".join(
+        f'<button type="button" data-window="{key}" aria-pressed="{str(key == selected).lower()}">'
+        f"{label}</button>" for key, (label, _) in RANGES.items())
     for _, name in FLAG_FIELDS:
         values[name] = "checked" if field(q, name) == "on" else ""
     values["project_options"] = "".join(f'<option value="{esc(p)}">' for p in project_names())

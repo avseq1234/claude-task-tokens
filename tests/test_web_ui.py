@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -26,6 +27,21 @@ class BuildArgsTest(unittest.TestCase):
              "by_phase": ["on"], "tagged_only": [""], "project": [""]}
         self.assertEqual(web_ui.build_args(q),
                          ["--tag=checkout/T3", "--since=2026-11-01", "--idle=1h", "--by-phase"])
+
+    def test_range_is_counted_back_from_now(self):
+        now = datetime(2026, 12, 24, 3, 30, 0, tzinfo=timezone.utc)
+        for key, since in (("1h", "2026-12-24T02:30:00"), ("12h", "2026-12-23T15:30:00"),
+                           ("30d", "2026-11-24T03:30:00")):
+            self.assertEqual(web_ui.build_args({"range": [key]}, now), [f"--since={since}"])
+
+    def test_range_replaces_dates(self):
+        now = datetime(2026, 12, 24, 3, 30, 0, tzinfo=timezone.utc)
+        q = {"range": ["1d"], "since": ["2026-11-01"], "until": ["2026-12-01"]}
+        self.assertEqual(web_ui.build_args(q, now), ["--since=2026-12-23T03:30:00"])
+
+    def test_unknown_range_keeps_dates(self):
+        q = {"range": ["5y"], "since": ["2026-11-01"]}
+        self.assertEqual(web_ui.build_args(q), ["--since=2026-11-01"])
 
     def test_dash_value_stays_a_value(self):
         self.assertEqual(web_ui.build_args({"tag": ["--format=csv"]}), ["--tag=--format=csv"])
